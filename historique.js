@@ -54,7 +54,8 @@ function summarize(time, get, sp) {
 }
 
 export async function mount(el, ctx) {
-  let sp, days, outs, built, byDay, sel, year;
+  let sp, days, outs, built, byDay, sel, year, fcErr = null;
+  const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
 
   async function load() {
     sp = ctx.spot();
@@ -64,21 +65,32 @@ export async function mount(el, ctx) {
     days = {};
     const F = h.fields;
     for (const m in h.m) h.m[m].forEach((rec, i) => { if (!rec) return; const k = addDays(h.start, i), o = {}; F.forEach((f, j) => o[f] = rec[j]); (days[k] = days[k] || {})[m] = o; });
-    // Recent days since the build, then the forecast: Open-Meteo forecast API with past days
-    try {
-      const vars = [`wind_speed_${sp.lvl}hPa`, "precipitation", "cloud_cover_mid", "cape", "temperature_2m", "dew_point_2m", "pressure_msl",
-        ...PL.flatMap(l => [`temperature_${l}hPa`, `geopotential_height_${l}hPa`])];
-      const u = `https://api.open-meteo.com/v1/forecast?latitude=${sp.lat}&longitude=${sp.lon}&hourly=${vars.join(",")}&models=${ctx.models.map(m => ctx.modelId(m)).join(",")}&past_days=14&forecast_days=10&timezone=${encodeURIComponent(TZ)}`;
-      const j = await (await fetch(u)).json(), hh = j.hourly, t0 = today();
-      for (const m of ctx.models) {
-        const s = summarize(hh.time, v => hh[`${v}_${ctx.modelId(m)}`] || hh.time.map(() => null), sp);
-        for (const k in s) if (k > built || k >= t0) (days[k] = days[k] || {})[m] = Object.assign(s[k], k >= t0 ? {fc: 1} : {});
-      }
-    } catch (e) { /* offline: archive only */ }
+    // Recent days since the build, then the forecast: Open-Meteo forecast API with past days.
+    // Summaries are kept 3 h in localStorage: Open-Meteo rate-limits by IP (429) and this request is heavy.
+    fcErr = null;
+    const t0 = today(), key = `alpes-hist-${sp.id}`, cached = store(key);
+    let sum = cached && cached.day === t0 && Date.now() - cached.t < 3 * 3600e3 ? cached.s : null;
+    if (!sum) {
+      try {
+        const vars = [`wind_speed_${sp.lvl}hPa`, "precipitation", "cloud_cover_mid", "cape", "temperature_2m", "dew_point_2m", "pressure_msl",
+          ...PL.flatMap(l => [`temperature_${l}hPa`, `geopotential_height_${l}hPa`])];
+        const u = `https://api.open-meteo.com/v1/forecast?latitude=${sp.lat}&longitude=${sp.lon}&hourly=${vars.join(",")}&models=${ctx.models.map(m => ctx.modelId(m)).join(",")}&past_days=14&forecast_days=10&timezone=${encodeURIComponent(TZ)}`;
+        let r = await fetch(u);
+        if (r.status === 429) { await new Promise(ok => setTimeout(ok, 2500)); r = await fetch(u); }
+        if (!r.ok) throw new Error(r.status === 429 ? "Open-Meteo limite le nombre de requêtes : réessayez dans une minute." : `Open-Meteo a répondu ${r.status}.`);
+        const j = await r.json(), hh = j.hourly;
+        if (!hh || !hh.time) throw new Error(j.reason || "réponse Open-Meteo incomplète.");
+        sum = {};
+        for (const m of ctx.models) sum[m] = summarize(hh.time, v => hh[`${v}_${ctx.modelId(m)}`] || hh.time.map(() => null), sp);
+        store(key, {t: Date.now(), day: t0, s: sum});
+      } catch (e) { fcErr = e && e.message ? e.message : "pas de réseau"; sum = cached ? cached.s : null; }
+    }
+    if (sum) for (const m of ctx.models) for (const k in sum[m] || {}) if (k > built || k >= t0) (days[k] = days[k] || {})[m] = Object.assign({}, sum[m][k], k >= t0 ? {fc: 1} : {});
+    for (const k in beforeCache) delete beforeCache[k];
     outs = c.outings.map(o => ({id: o[0], date: o[1], end: o[2], cond: o[3], act: o[4], alt: o[5], title: (o[6] || "").trim(), author: o[7]}));
     byDay = {}; outs.forEach(o => (byDay[o.date] = byDay[o.date] || []).push(o));
     // Start on the first good slot to come, else today
-    const t0 = today(), slots = upcoming();
+    const slots = upcoming();
     const first = slots.find(k => (verdict(k) || {}).v === 0) || slots[0] || t0;
     sel = sel && days[sel] ? sel : first;
     year = +sel.slice(0, 4);
@@ -216,7 +228,11 @@ export async function mount(el, ctx) {
 
   function drawSlots() {
     const box = el.querySelector("#h-slots"), ks = upcoming();
-    if (!ks.length) { box.innerHTML = `<p class="h-read">Prévision indisponible (hors ligne ?) : seules les archives sont affichées.</p>`; return; }
+    if (!ks.length) {
+      box.innerHTML = `<p class="h-read warn">Prévision indisponible : ${esc(fcErr || "pas de réseau")}</p><p class="h-small">Seules les archives sont affichées. <button class="h-go" id="h-retry">Réessayer</button></p>`;
+      box.querySelector("#h-retry").onclick = () => { store(`alpes-hist-${sp.id}`, null); load(); };
+      return;
+    }
     box.innerHTML = ks.map(k => { const v = verdict(k); if (!v) return ""; const b = beforeC(k), warn = b && b.read.some(x => x.c === "warn");
       return `<button class="day h-slot ${CLS[v.v]}" data-k="${k}" aria-pressed="${k === sel}"><b>${fmtShort(k)}</b><span class="v">${LBL[v.v]}</span><small class="why">${reason(k)}</small>${warn ? `<small class="hum">jours d'avant ⚠</small>` : ""}</button>`; }).join("");
     box.querySelectorAll("button[data-k]").forEach(b => b.onclick = () => go(b.dataset.k, false));
